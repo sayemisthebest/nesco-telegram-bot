@@ -287,15 +287,14 @@ async def run_once(args, cache):
     bot, meters, chat_id = get_bot_and_ids()
     unit_rate = max(0.0, float(args.unit_rate))
     daily_charge = max(0.0, float(args.daily_charge))
-    avg_units = max(0.0, float(args.avg_d aily_units))  # note: CLI -> avg-daily-units
+    avg_units = max(0.0, float(args.avg_daily_units))  # <-- fixed name
 
     for meter in meters:
         balance, time_info = retry_fetch(meter)
 
-        # update cache/history before deciding (so sparkline grows)
-        append_history(cache, meter, balance)
-
+        # get last BEFORE appending new value so "changed" compares correctly
         last = get_last_balance(cache, meter)
+
         changed = (
             balance is not None
             and last is not None
@@ -303,6 +302,9 @@ async def run_once(args, cache):
         ) or (last is None and balance is not None)
 
         low_now = balance is not None and balance <= args.low_threshold
+
+        # now append to history (so sparkline grows after each run)
+        append_history(cache, meter, balance)
 
         should_send = True
         if args.notify_on_change and not (changed or low_now):
