@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NESCO Prepaid Balance → Telegram (Enhanced)
-------------------------------------------
+NESCO Prepaid Balance → Telegram (Enhanced, robust env parsing)
+----------------------------------------------------------------
 Features:
 - Multiple meters via CUST_LIST (comma-separated) or single CUST_NO
 - Robust scrape with CSRF token, retry/backoff, headers
@@ -10,11 +10,12 @@ Features:
 - Low-balance alerts and change-only notifications
 - Days-left estimate using simple tariff/daily-usage inputs
 - Balance history + ASCII sparkline per meter
-- Works fine with GitHub Actions or local run
+- Works with GitHub Actions or local run
+- SAFE: handles empty env/vars without crashing
 
 Environment vars (or CLI overrides):
-  BOT_TOKEN, CHAT_ID, CUST_NO, CUST_LIST, LOW_THRESHOLD,
-  UNIT_RATE, DAILY_CHARGE, AVG_DAILY_UNITS
+  BOT_TOKEN, CHAT_ID, CUST_NO, CUST_LIST,
+  LOW_THRESHOLD, UNIT_RATE, DAILY_CHARGE, AVG_DAILY_UNITS
 """
 
 import os
@@ -29,21 +30,53 @@ from typing import Optional, Tuple, Dict, Any, List
 import requests
 from bs4 import BeautifulSoup
 from telegram import Bot
-from statistics import mean
 import argparse
 
 URL = "https://customer.nesco.gov.bd/pre/panel"
 
-# ---------- CLI ----------
+# ---------- CLI (robust to empty env values) ----------
 def parse_args():
+    def env_float(name: str, default: float) -> float:
+        v = os.getenv(name)
+        if v is None:
+            return float(default)
+        v = str(v).strip()
+        if v == "":
+            return float(default)
+        try:
+            return float(v)
+        except Exception:
+            return float(default)
+
+    def env_int(name: str, default: int) -> int:
+        v = os.getenv(name)
+        if v is None:
+            return int(default)
+        v = str(v).strip()
+        if v == "":
+            return int(default)
+        try:
+            return int(v)
+        except Exception:
+            return int(default)
+
     p = argparse.ArgumentParser(description="NESCO → Telegram notifier (enhanced)")
-    p.add_argument("--interval", type=int, default=0, help="Loop every N minutes (0 = run once)")
-    p.add_argument("--cache-file", default="nesco_cache.json", help="Path to cache JSON")
-    p.add_argument("--notify-on-change", action="store_true", help="Only send message if balance changed or is low")
-    p.add_argument("--low-threshold", type=float, default=float(os.getenv("LOW_THRESHOLD", "50")), help="Low balance threshold (Tk)")
-    p.add_argument("--unit-rate", type=float, default=float(os.getenv("UNIT_RATE", "0") or 0), help="Tk/kWh (placeholder)")
-    p.add_argument("--daily-charge", type=float, default=float(os.getenv("DAILY_CHARGE", "0") or 0), help="Tk/day (placeholder)")
-    p.add_argument("--avg-daily-units", type=float, default=float(os.getenv("AVG_DAILY_UNITS", "0") or 0), help="kWh/day average usage")
+    p.add_argument("--interval", type=int, default=env_int("INTERVAL", 0),
+                   help="Loop every N minutes (0 = run once)")
+    p.add_argument("--cache-file", default=os.getenv("CACHE_FILE", "nesco_cache.json"),
+                   help="Path to cache JSON")
+    p.add_argument("--notify-on-change", action="store_true",
+                   help="Only send message if balance changed or is low")
+
+    # Use env_* so empty repo variables won't crash
+    p.add_argument("--low-threshold", type=float, default=env_float("LOW_THRESHOLD", 50.0),
+                   help="Low balance threshold (Tk)")
+    p.add_argument("--unit-rate", type=float, default=env_float("UNIT_RATE", 0.0),
+                   help="Tk/kWh (placeholder)")
+    p.add_argument("--daily-charge", type=float, default=env_float("DAILY_CHARGE", 0.0),
+                   help="Tk/day (placeholder)")
+    p.add_argument("--avg-daily-units", type=float, default=env_float("AVG_DAILY_UNITS", 0.0),
+                   help="kWh/day average usage")
     return p.parse_args()
 
 # ---------- Bangla numerals helpers ----------
@@ -110,7 +143,6 @@ def parse_balance_and_time(soup: BeautifulSoup) -> Tuple[Optional[float], Option
             except Exception:
                 balance = None
 
-    # Updated time (label contains Bengali text)
     time_info = None
     for lab in soup.find_all("label"):
         text = lab.get_text(" ", strip=True)
@@ -154,7 +186,7 @@ def append_history(cache: Dict[str, Any], meter: str, balance: Optional[float]) 
     key = f"meter:{meter}"
     hist = cache.get(key, {}).get("history", [])
     hist.append(entry)
-    hist = hist[-14:]
+    hist = hist[-14:]  # keep last 14 points
     cache.setdefault(key, {})
     cache[key]["history"] = hist
     cache[key]["last_balance"] = entry["balance"]
@@ -200,7 +232,7 @@ def get_bot_and_ids() -> Tuple[Bot, List[str], str]:
     if not token or not chat_id:
         raise RuntimeError("BOT_TOKEN and CHAT_ID must be set")
 
-    meters = []
+    meters: List[str] = []
     cust_list = os.getenv("CUST_LIST", "").strip()
     if cust_list:
         meters = [m.strip() for m in cust_list.split(",") if m.strip()]
@@ -219,9 +251,16 @@ async def send_message(bot: Bot, chat_id: str, text: str):
 def fmt_money(x: Optional[float]) -> str:
     return "N/A" if x is None else f"{x:.2f}"
 
-def build_msg(meter: str, balance: Optional[float], time_info: Optional[str],
-              low_threshold: float, unit_rate: float, daily_charge: float, avg_units: float,
-              hist_balances: List[float]) -> Tuple[str, bool]:
+def build_msg(
+    meter: str,
+    balance: Optional[float],
+    time_info: Optional[str],
+    low_threshold: float,
+    unit_rate: float,
+    daily_charge: float,
+    avg_units: float,
+    hist_balances: List[float],
+) -> Tuple[str, bool]:
     low = balance is not None and balance <= low_threshold
     days_left = estimate_days_left(balance, unit_rate, daily_charge, avg_units)
     days_txt = "N/A" if days_left is None or not math.isfinite(days_left) else f"{days_left:.1f} days"
@@ -248,20 +287,26 @@ async def run_once(args, cache):
     bot, meters, chat_id = get_bot_and_ids()
     unit_rate = max(0.0, float(args.unit_rate))
     daily_charge = max(0.0, float(args.daily_charge))
-    avg_units = max(0.0, float(args.avg_daily_units))
+    avg_units = max(0.0, float(args.avg_d aily_units))  # note: CLI -> avg-daily-units
 
     for meter in meters:
         balance, time_info = retry_fetch(meter)
-        last = get_last_balance(cache, meter)
-        hist_before = get_history(cache, meter)
 
-        changed = (balance is not None and last is not None and round(balance, 2) != round(last, 2)) or (last is None and balance is not None)
+        # update cache/history before deciding (so sparkline grows)
+        append_history(cache, meter, balance)
+
+        last = get_last_balance(cache, meter)
+        changed = (
+            balance is not None
+            and last is not None
+            and round(balance, 2) != round(last, 2)
+        ) or (last is None and balance is not None)
+
         low_now = balance is not None and balance <= args.low_threshold
+
         should_send = True
         if args.notify_on_change and not (changed or low_now):
             should_send = False
-
-        append_history(cache, meter, balance)
 
         if should_send:
             hist_after = get_history(cache, meter)
