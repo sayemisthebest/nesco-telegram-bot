@@ -4,7 +4,7 @@
 NESCO Prepaid Balance → Telegram (Enhanced, robust env parsing)
 ----------------------------------------------------------------
 Features:
-- Multiple meters via CUST_LIST (comma-separated) or single CUST_NO
+- Multiple meters via CUST_LIST (comma-separated, optional names) or single CUST_NO
 - Robust scrape with CSRF token, retry/backoff, headers
 - Bangla numerals → float; localized date handling
 - Low-balance alerts and change-only notifications
@@ -14,7 +14,7 @@ Features:
 - SAFE: handles empty env/vars without crashing
 
 Environment vars (or CLI overrides):
-  BOT_TOKEN, CHAT_ID, CUST_NO, CUST_LIST,
+  BOT_TOKEN, CHAT_ID, CUST_NO, CUST_LIST (optional Name:Meter format),
   LOW_THRESHOLD, UNIT_RATE, DAILY_CHARGE, AVG_DAILY_UNITS
 """
 
@@ -250,20 +250,35 @@ def estimate_days_left(balance: Optional[float], unit_rate: float, daily_charge:
     return balance / avg_daily_cost
 
 # ---------- Telegram ----------
-def get_bot_and_ids() -> Tuple[Bot, List[str], str]:
+def parse_meter_entry(entry: str) -> Tuple[str, Optional[str]]:
+    raw = entry.strip()
+    for sep in ("|", ":", "="):
+        if sep in raw:
+            left, right = [p.strip() for p in raw.split(sep, 1)]
+            if left and right:
+                left_is_num = left.isdigit()
+                right_is_num = right.isdigit()
+                if left_is_num and not right_is_num:
+                    return left, right
+                if right_is_num and not left_is_num:
+                    return right, left
+            break
+    return raw, None
+
+def get_bot_and_ids() -> Tuple[Bot, List[Tuple[str, Optional[str]]], str]:
     token = os.getenv("BOT_TOKEN")
     chat_id = os.getenv("CHAT_ID")
     if not token or not chat_id:
         raise RuntimeError("BOT_TOKEN and CHAT_ID must be set")
 
-    meters: List[str] = []
+    meters: List[Tuple[str, Optional[str]]] = []
     cust_list = os.getenv("CUST_LIST", "").strip()
     if cust_list:
-        meters = [m.strip() for m in cust_list.split(",") if m.strip()]
+        meters = [parse_meter_entry(m) for m in cust_list.split(",") if m.strip()]
     else:
         single = os.getenv("CUST_NO", "").strip()
         if single:
-            meters = [single]
+            meters = [(single, None)]
     if not meters:
         raise RuntimeError("Provide CUST_NO or CUST_LIST in environment")
 
@@ -277,6 +292,7 @@ def fmt_money(x: Optional[float]) -> str:
 
 def build_msg(
     meter: str,
+    meter_name: Optional[str],
     balance: Optional[float],
     time_info: Optional[str],
     low_threshold: float,
@@ -298,10 +314,14 @@ def build_msg(
         f"{emoji} *NESCO Prepaid Meter*",
         "━━━━━━━━━━━━━━━━━━━━━━━",
         f"*Meter:* `{meter}`",
+    ]
+    if meter_name:
+        lines.append(f"*Meter Name:* {meter_name}")
+    lines.extend([
         f"*Balance:* {fmt_money(balance)} Tk",
         f"*Updated:* {time_info or 'N/A'}",
         f"*Usage (24h):* {usage_txt}",
-    ]
+    ])
     if unit_rate > 0 and avg_units > 0:
         lines.append(f"*Est. days left:* {days_txt}")
     if spark:
@@ -317,11 +337,11 @@ async def run_once(args, cache):
     daily_charge = max(0.0, float(args.daily_charge))
     avg_units = max(0.0, float(args.avg_daily_units))  # <-- fixed name
 
-    for meter in meters:
-        balance, time_info = retry_fetch(meter)
+    for meter_id, meter_name in meters:
+        balance, time_info = retry_fetch(meter_id)
 
         # get last BEFORE appending new value so "changed" compares correctly
-        last = get_last_balance(cache, meter)
+        last = get_last_balance(cache, meter_id)
 
         changed = (
             balance is not None
@@ -332,16 +352,16 @@ async def run_once(args, cache):
         low_now = balance is not None and balance <= args.low_threshold
 
         # now append to history (so sparkline grows after each run)
-        append_history(cache, meter, balance)
+        append_history(cache, meter_id, balance)
 
         should_send = True
         if args.notify_on_change and not (changed or low_now):
             should_send = False
 
         if should_send:
-            hist_after = get_history_entries(cache, meter)
+            hist_after = get_history_entries(cache, meter_id)
             msg, _ = build_msg(
-                meter, balance, time_info, args.low_threshold,
+                meter_id, meter_name, balance, time_info, args.low_threshold,
                 unit_rate, daily_charge, avg_units, hist_after
             )
             await send_message(bot, chat_id, msg)
