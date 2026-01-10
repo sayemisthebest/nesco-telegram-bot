@@ -197,10 +197,10 @@ def get_last_balance(cache: Dict[str, Any], meter: str) -> Optional[float]:
     val = cache.get(key, {}).get("last_balance")
     return float(val) if val is not None else None
 
-def get_history(cache: Dict[str, Any], meter: str) -> List[float]:
+def get_history_entries(cache: Dict[str, Any], meter: str) -> List[Dict[str, Any]]:
     key = f"meter:{meter}"
     hist = cache.get(key, {}).get("history", [])
-    return [float(h["balance"]) for h in hist]
+    return [h for h in hist if isinstance(h, dict)]
 
 # ---------- Sparkline ----------
 def sparkline(seq: List[float]) -> str:
@@ -215,6 +215,30 @@ def sparkline(seq: List[float]) -> str:
         i = int((x - mn) / (mx - mn) * (len(ticks) - 1))
         out.append(ticks[i])
     return "".join(out)
+
+# ---------- 24h usage ----------
+def usage_last_24h(history: List[Dict[str, Any]], current_balance: Optional[float]) -> Optional[float]:
+    if current_balance is None or not history:
+        return None
+    latest_ts = history[-1].get("ts")
+    if not isinstance(latest_ts, int):
+        return None
+    cutoff = latest_ts - 24 * 60 * 60
+    base_entry = None
+    for entry in reversed(history):
+        ts = entry.get("ts")
+        if isinstance(ts, int) and ts <= cutoff:
+            base_entry = entry
+            break
+    if not base_entry:
+        return None
+    base_balance = base_entry.get("balance")
+    if base_balance is None:
+        return None
+    try:
+        return float(base_balance) - float(current_balance)
+    except Exception:
+        return None
 
 # ---------- Days-left estimate ----------
 def estimate_days_left(balance: Optional[float], unit_rate: float, daily_charge: float, avg_daily_units: float) -> Optional[float]:
@@ -259,12 +283,15 @@ def build_msg(
     unit_rate: float,
     daily_charge: float,
     avg_units: float,
-    hist_balances: List[float],
+    history: List[Dict[str, Any]],
 ) -> Tuple[str, bool]:
     low = balance is not None and balance <= low_threshold
     days_left = estimate_days_left(balance, unit_rate, daily_charge, avg_units)
     days_txt = "N/A" if days_left is None or not math.isfinite(days_left) else f"{days_left:.1f} days"
+    hist_balances = [float(h["balance"]) for h in history if "balance" in h]
     spark = sparkline(hist_balances[-10:]) if hist_balances else ""
+    usage_24h = usage_last_24h(history, balance)
+    usage_txt = "N/A" if usage_24h is None else f"{usage_24h:+.2f} Tk"
     emoji = "⚠️" if low else ("✅" if balance is not None else "❌")
 
     lines = [
@@ -273,6 +300,7 @@ def build_msg(
         f"*Meter:* `{meter}`",
         f"*Balance:* {fmt_money(balance)} Tk",
         f"*Updated:* {time_info or 'N/A'}",
+        f"*Usage (24h):* {usage_txt}",
     ]
     if unit_rate > 0 and avg_units > 0:
         lines.append(f"*Est. days left:* {days_txt}")
@@ -311,7 +339,7 @@ async def run_once(args, cache):
             should_send = False
 
         if should_send:
-            hist_after = get_history(cache, meter)
+            hist_after = get_history_entries(cache, meter)
             msg, _ = build_msg(
                 meter, balance, time_info, args.low_threshold,
                 unit_rate, daily_charge, avg_units, hist_after
