@@ -1,9 +1,9 @@
-name: NESCO Bot (3x daily)
+name: NESCO Bot (daily)
 
 on:
   schedule:
-    # 02:00, 10:00, 17:00 UTC → 08:00, 16:00, 23:00 Asia/Dhaka
-    - cron: "0 2,10,17 * * *"
+    # 03:00 UTC = 09:00 Asia/Dhaka
+    - cron: "0 3 * * *"
   workflow_dispatch: {}  # allow manual run
 
 permissions:
