@@ -285,7 +285,7 @@ def get_bot_and_ids() -> Tuple[Bot, List[Tuple[str, Optional[str]]], str]:
     return Bot(token=token), meters, chat_id
 
 async def send_message(bot: Bot, chat_id: str, text: str):
-    await bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+    await bot.send_message(chat_id=chat_id, text=text)
 
 def fmt_money(x: Optional[float]) -> str:
     return "N/A" if x is None else f"{x:.2f}"
